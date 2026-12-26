@@ -1,0 +1,33 @@
+name: Tests
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    container: archlinux:base
+    timeout-minutes: 15
+    env:
+      OPENBLAS_NUM_THREADS: "1"
+      MAGICK_THREAD_LIMIT: "2"
+      LANG: C.UTF-8
+    steps:
+      - name: Install build and OCR dependencies
+        run: |
+          pacman -Syu --noconfirm --needed git gcc sane python python-numpy python-pillow \
+            imagemagick tesseract tesseract-data-deu tesseract-data-eng tesseract-data-osd \
+            qpdf poppler ttf-dejavu
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check installer and compile button helper
+        run: |
+          bash -n einrichten.sh
+          gcc -std=c17 -O2 -Wall -Wextra -Werror -fstack-protector-strong \
+            -D_FORTIFY_SOURCE=3 -o "$RUNNER_TEMP/button" button.c -lsane
+      - name: Test installation, document processing and OCR without a scanner
+        run: python3 -B -m unittest -v

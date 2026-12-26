@@ -1,0 +1,18 @@
+# ScanSnap Linux Assistant
+[Unit]
+Description=ScanSnap iX1400 – Scan-Taste und lokale PDF-Texterkennung
+PartOf=graphical-session.target
+After=graphical-session-pre.target
+
+[Service]
+Type=exec
+EnvironmentFile=%h/.config/scansnap.conf
+Environment=OPENBLAS_NUM_THREADS=1 MAGICK_THREAD_LIMIT=2
+ExecStart=/usr/bin/python3 -I -B -u %h/.local/lib/scansnap/scansnap.py
+UMask=0077
+NoNewPrivileges=yes
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

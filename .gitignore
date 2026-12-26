@@ -1,0 +1,24 @@
+# Local configuration and build output
+.agents/
+.aws/
+.codex/
+.env*
+__pycache__/
+*.py[cod]
+*.o
+/button
+scansnap.conf
+# Do not commit raw scans, OCR output or private documents.
+.Scan_*/
+Scans/
+*.pnm
+*.ppm
+*.pgm
+*.jpg
+*.jpeg
+*.png
+*.tif
+*.tiff
+*.pdf
+*.txt
+*.log
