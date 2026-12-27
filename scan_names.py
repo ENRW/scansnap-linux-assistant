@@ -2,20 +2,32 @@
 import re
 import unicodedata
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 
 
 FOLDERS = {"rechnung": "Rechnungen", "lieferschein": "Lieferscheine"}
 TYPES = {"Bons": "Bon", "Rechnungen": "Rechnung", "Lieferscheine": "Lieferschein", "": "Dokument"}
 KEYWORD = re.compile(r"\b(" + "|".join(r"\s*".join(word) for word in FOLDERS) + r")\b", re.I)
-CONTINUATION = re.compile(r"\b(?:seite|page|blatt)\s*:?\s*0*(?:[2-9]|[1-9]\d+)\b|\bfortsetzung\b", re.I)
+PAGE = re.compile(
+    r"\b(?:seite|page|blatt|s\.)\s*(?:nr\.?)?\s*:?\s*(?P<current>\d{1,4}|[il])"
+    r"(?:\s*(?:von|of|v\.|/)\s*(?P<total>\d{1,4}|[il]))?(?![\w/]|[.,]\d)", re.I)
+PAGE_ONLY = re.compile(r"[-–( ]*(?P<current>\d{1,3})\s*(?:von|of|/)\s*(?P<total>\d{1,3})[-–) ]*", re.I)
+PAGE_LINK = re.compile(r"\b(?:siehe|vgl|beachte\w*|verweis|laut|auf|ab|bis|von|wie|aus|folgt)\b", re.I)
+CONTINUATION = re.compile(r"^(?:\S+\s*[-:]\s*)?fortsetzung\b(?!\s+(?:folgt|auf))", re.I)
 NUMBER = r"\s*\.?\s*-?\s*(?:nr\.?|nummer|no\.?|#)(?![a-z])"
 LABELS = {
     "Rechnungen": re.compile(r"\b(?:rechnung(?:s)?|rechn|rg|re)" + NUMBER, re.I),
     "Lieferscheine": re.compile(r"\b(?:lieferschein(?:s)?|liefersch|ls)" + NUMBER, re.I),
 }
-GENERIC = re.compile(r"^(?:beleg|dokument)" + NUMBER, re.I)
+GENERIC = re.compile(r"\b(?:beleg|dokument)" + NUMBER, re.I)
+OCR_TITLE = {
+    "Lieferscheine": re.compile(r"\bl[il1]efe\s*rsche(?:[il1]n|m)\b", re.I),
+    "Rechnungen": re.compile(r"\brechnun[qg]\b", re.I),
+}
+REFERENCE_LINK = re.compile(
+    r"\b(?:siehe|vgl|gemäß|gemäss|nach|laut|bezug|betrifft|zu|zur|zum|für|aus|"
+    r"verweis|bezieht|entspricht|begleichen|nennen|angeben)\b", re.I)
 COLUMN = re.compile(
     r"\b(?:rechnung(?:s)?|rechn|rg|re|lieferschein(?:s)?|liefersch|ls|kunde[n]?|kd|"
     r"bestell|auftrag[s]?|beleg)" + NUMBER +
@@ -55,7 +67,7 @@ def read_number(value):
 def labelled_number(lines, label):
     for i, line in enumerate(lines):
         match = label.search(line)
-        if not match:
+        if not match or REFERENCE_LINK.search(line[:match.start()]):
             continue
         value = line[match.end():].lstrip(" #:=.-")
         if i + 1 < len(lines):
@@ -69,7 +81,20 @@ def labelled_number(lines, label):
                     continue
                 value = values[col]
             elif not value:
-                value = lines[i + 1]
+                # Manche OCR-Blöcke enthalten zuerst die Spalte der Feldnamen
+                # und danach die Werte. Nur das erste Feld darf sie zuordnen.
+                if i and lines[i - 1].endswith(":") and COLUMN.search(lines[i - 1]):
+                    continue
+                for n, following in enumerate(lines[i + 1:i + 13]):
+                    if not re.fullmatch(r"[\w .-]{2,32}:", following):
+                        value = following
+                        if n >= 2 and not read_number(value):
+                            # Fremde Spalte zwischen Feldnamen und Werteblock.
+                            for row in lines[i + n + 2:i + 13]:
+                                if re.match(r"^[\w./-]+\s+vom\s+\d", row, re.I):
+                                    value = row
+                                    break
+                        break
         number = read_number(value)
         if number:
             return number
@@ -82,13 +107,50 @@ class Title:
     heading: bool = False
     reference: str = ""
     continuation: bool = False
+    page_number: int = 0
+    total_pages: int = 0
+
+
+def page_counter(lines):
+    """Seitenzähler auch ohne Dokumenttitel auswerten. Verweise im Satz übergehen."""
+    best = (0, 0)
+    for i, line in enumerate(lines):
+        match = PAGE.search(line)
+        if match:
+            if PAGE_LINK.search(line[:match.start()]):
+                continue
+        elif i < 4 or i >= len(lines) - 4:
+            # Nur freistehende Brüche am Seitenrand, keine Artikelnummern im Text.
+            match = PAGE_ONLY.fullmatch(line)
+            if i and any(label.search(lines[i - 1]) for label in (*LABELS.values(), GENERIC)):
+                continue
+        if not match:
+            continue
+        def value(part):
+            return 1 if part and part.casefold() in ("i", "l") else int(part or 0)
+        current, total = value(match["current"]), value(match["total"])
+        if not current or (match["total"] and total < current) or (not total and current > 99):
+            continue
+        if total:
+            return current, total
+        if not best[0]:
+            best = current, 0
+    return best
 
 
 def classify(text):
     """Eine Überschrift hat Vorrang vor Verweisen im Fließtext."""
     lines = lines_of(text)
-    continued = bool(CONTINUATION.search(text))
+    page, total = page_counter(lines)
+    continued = page > 1 or (not page and any(CONTINUATION.search(line) for line in lines))
+    def title(folder, heading=False, reference=""):
+        return Title(folder, heading, reference, continued, page, total)
+
+    # Der Briefkopf kann als mehrere aufeinanderfolgende Spalten gelesen werden.
+    header = lines[:40]
+    generic = labelled_number(header, GENERIC)
     fallback = ""
+    headings = []
     for index, line in enumerate(lines):
         match = KEYWORD.search(line)
         if not match:
@@ -97,27 +159,97 @@ def classify(text):
         fallback = fallback or folder
         before = line[:match.start()].strip(" #*:-").casefold()
         after = line[match.end():].strip(" #*:-")
-        if index >= 24 or before not in ("", "ihre", "ihr", "original", "kopie", "storno"):
+        if index >= len(header) or REFERENCE_LINK.search(before):
+            continue
+        inline = before not in ("", "ihre", "ihr", "original", "kopie", "storno")
+        if inline and not generic:
             continue
         bare = re.sub(r"^(?:nr\.?|nummer|no\.?)\s*[-:#]?\s*", "", after, flags=re.I)
         number = read_number(bare)
         if after and not number and not re.match(r"(nr\b|nummer\b|vom\b|seite\b|für\b|zu\b|\d)", after, re.I):
             continue
-        number = number or labelled_number(lines, LABELS[folder])
+        # Eine Jahres-/Formularkennung der Überschrift kann auf allen Belegen
+        # gleich sein. Beschriftete Nummern sind dann verlässlicher.
+        if generic and (inline or (after == bare and re.fullmatch(r"[\d/]+", number))):
+            number = labelled_number(header, LABELS[folder]) or generic
+        number = number or labelled_number(header, LABELS[folder])
         if not number and not bare.strip() and index + 1 < len(lines):
             following = lines[index + 1]
             marker = re.match(NUMBER, following, re.I)
-            if marker or re.fullmatch(r"(?:[a-z]{1,6}\s+)?[\w./-]+", following, re.I):
+            if marker or (not PAGE_ONLY.fullmatch(following) and
+                          re.fullmatch(r"(?:[a-z]{1,6}\s+)?[\w./-]+", following, re.I)):
                 number = read_number(following[marker.end():] if marker else following)
-        return Title(folder, True, number, continued)
-    # Eine eigenständige Nummernzeile hilft auch bei einer unlesbaren Überschrift.
+        # Eine eigenständige Überschrift hat Vorrang vor Nummern anderer Belege.
+        headings.append(((not inline, not after), title(folder, True, number or generic)))
+    if headings:
+        return max(headings, key=lambda item: item[0])[1]
+    # Auch ein beschriftetes Feld neben Datum oder Kundennummer kann ein Dokument beginnen.
     for folder, label in LABELS.items():
-        if any(label.search(line) for line in lines[:24]):
-            number = labelled_number(lines, label)
-            if number:
-                heading = any(label.match(line) for line in lines[:24])
-                return Title(folder, heading, number, continued)
-    return Title(fallback)
+        number = labelled_number(header, label)
+        if number:
+            return title(folder, True, number)
+    if generic:
+        # OCR-Verwechslungen I/l/1 und rn/m nur mit einem zweiten Belegmerkmal.
+        for folder, pattern in OCR_TITLE.items():
+            if any(pattern.search(line) and not REFERENCE_LINK.search(line) for line in header):
+                return title(folder, True, generic)
+    return title(fallback, reference=generic)
+
+
+def needs_header_check(title, text):
+    """Ein mehrspaltiges Nummernfeld kann im OCR-Text hinter den Werten stehen."""
+    lines = lines_of(text)
+    header = lines[:54]
+    if not any(GENERIC.search(line) for line in header):
+        # Bei vertauschten Spalten kann der gesamte Briefkopf zuletzt kommen.
+        # Nur eine zweite Lesung des oberen Bildteils darf ihn bestätigen.
+        return bool(title.folder and not title.heading and not title.reference
+                    and any(GENERIC.search(line) for line in lines[54:]))
+    return (not title.heading or not title.reference or title.reference.isdigit()
+            or not labelled_number(header[:40], GENERIC))
+
+
+def agrees_with_short_number(title, other, text):
+    """Die Langform muss auch im ersten Durchlauf beim Belegdatum stehen."""
+    rows = lines_of(text)[:54]
+    ref = other.reference
+    if not (re.fullmatch(r"\d{5,}/\d+", ref)
+            and any(re.match(re.escape(ref) + r"\s+vom\s+\d", row, re.I) for row in rows)):
+        return False
+    # Der Schrägstrich der Kurznummer kann wie eine 1 aussehen.
+    if re.fullmatch(r"\d{6,}", title.reference):
+        return len(title.reference) < len(ref) and ref.replace("/", "1").endswith(title.reference)
+    # Bei spaltenweiser OCR rutscht bisweilen eine einzelne Ziffer unter
+    # das leere Nummernfeld. Dann zusätzlich die Überschrift abgleichen.
+    if not (re.fullmatch(r"\d{1,2}", title.reference)
+            and any(row == title.reference and (field := GENERIC.search(previous))
+                    and not previous[field.end():].strip(" #:=.-")
+                    for previous, row in zip(rows, rows[1:]))):
+        return False
+    for row in rows:
+        heading = KEYWORD.match(row)
+        if heading and FOLDERS["".join(heading[1].split()).casefold()] == other.folder:
+            short = row[heading.end():].strip(" #:=.-")
+            if re.fullmatch(r"\d{4,}/\d+", short) and ref.endswith(short):
+                return True
+    return False
+
+
+def confirm_header(title, header, text=""):
+    """Nur eine durch das beschriftete Feld bestätigte Nummer übernehmen."""
+    other = classify(header)
+    if (not other.heading or not other.reference or
+            other.reference != labelled_number(lines_of(header), GENERIC) or
+            (title.folder and title.folder != other.folder)):
+        return title
+    # Bei einer Kurznummer im Titel oder einem fehlenden Schrägstrich müssen
+    # die erkannten Ziffern mit dem vollständigen Nummernfeld übereinstimmen.
+    before = title.reference.replace("/", "").casefold()
+    full = other.reference.replace("/", "").casefold()
+    if (before and before != full and not (len(before) >= 4 and full.endswith(before))
+            and not agrees_with_short_number(title, other, text)):
+        return title
+    return replace(title, folder=other.folder, heading=True, reference=other.reference)
 
 
 def parse_date(match):
@@ -140,9 +272,16 @@ UNRELATED = re.compile(
     r"lieferschein|versand|gültig|skonto|buchung|wertstellung|mahn|abhol|frist|zeitraum)\w*", re.I)
 
 
-def issue_date(pages, folder):
+def issue_date(pages, folder, reference=""):
     """Vorrang für das Datum des Belegs, danach für wiederholte Datumsangaben."""
     specific = DATE_LABEL.get(folder, r"(?!)")
+    # Bei getrennt erkannten Spalten steht der Wert auch allein auf einer
+    # Zeile. Nur die Nummer dieses Belegs darf sein Datum kennzeichnen.
+    dated_ref = None
+    if reference and folder in LABELS:
+        dated_ref = re.compile(
+            rf"(?:^|(?:{GENERIC.pattern}|{LABELS[folder].pattern})\s*[:#=-]?\s*)"
+            rf"{re.escape(reference)}\s+vom$", re.I)
     dates = {}
     frequency = Counter()
     for page in pages:
@@ -157,6 +296,8 @@ def issue_date(pages, folder):
                     prefix = page[i - 1].rstrip(" :.-").casefold()
                 if re.search(r"\b(?:" + specific + r")$", prefix):
                     score = 5
+                elif dated_ref and dated_ref.search(prefix):
+                    score = 4
                 elif re.search(r"\b(?:belegdatum|ausstellungsdatum|dokumentdatum|kassendatum)$", prefix):
                     score = 4
                 elif (re.search(r"\b(?:datum|date)$", prefix)
@@ -177,36 +318,69 @@ LEGAL = re.compile(
     r"\b(?:(?:GmbH|AG|UG|SE)\s*(?:&|und)\s*Co\.?\s*(?:KG(?:aA)?|OHG)|"
     r"UG\s*\(haftungsbeschränkt\)|(?:GmbH|mbH|AG|SE|KG(?:aA)?|OHG|GbR|UG|eG|Ltd|Inc|"
     r"e\.\s?[KV]|B\.V)\b)", re.I)
-ISSUER = re.compile(r"^(?:absender|lieferant|verkäufer|händler|rechnungsaussteller|aussteller|firma)\s*:\s*", re.I)
+ISSUER = re.compile(
+    r"^(?:absender|lieferant|verkäufer|händler|versender|aussteller|rechnungs(?:aus)?steller|"
+    r"auftragnehmer|leistungserbringer|rechnung von|lieferung von|seller|supplier)\s*(?:[:\-]\s*|$)", re.I)
 RECIPIENT = re.compile(
-    r"^(?:an\b|herr[n]?\b|frau\b|familie\b|kunde\b|empfänger|rechnung(?:sadresse|sanschrift|sempfänger| an\b)|"
-    r"liefer(?:adresse|anschrift)|versandadresse|warenempfänger|z\.\s*h|bill to|ship to)", re.I)
+    r"^(?:an\b|herr[n]?\b|frau\b|familie\b|firma\b|kunde\b|empfänger|besteller\b|auftraggeber|"
+    r"rechnung(?:s[- ]?(?:adresse|anschrift|empfänger)| an\b)|liefer(?:adresse|anschrift|ung an\b)|"
+    r"versand(?:adresse| an\b)|warenempfänger|z\.\s*h|bill to|ship to)", re.I)
+POSTAL = re.compile(r"(?:\b\d{5}\s+\D|(?:str\.|straße|strasse|weg|platz|gasse|ring)\s+\d)", re.I)
 NON_NAME = re.compile(
     r"(?:\b(?:datum|beleg|kunden?[- ]?nr|kassenbon|quittung|kopie|seite|kontakt|anschrift|"
     r"bestellung|angebot|vielen dank|willkommen|tel|telefon|fax|mobil|ust|steuer|iban|bic|bank|"
     r"postfach|summe|eur|artikel|zahlart|unterschrift|original|fortsetzung|www)\b|"
     r"rechnung|lieferschein|str(?:asse|aße|\.)|[@:=]|\d{5,})", re.I)
 WEB = re.compile(r"\bwww\s*\.\s*([\w-]+)\s*\.\s*[a-z]{2,}\b", re.I)
+CONTACT = re.compile(r"\b(?:info|kontakt|office|service)@([\w-]+)\.[a-z]{2,}\b", re.I)
 
 
-def company(lines, receipt):
-    """Aussteller im Briefkopf suchen, Adressblock des Empfängers überspringen."""
-    header = lines[:18]
-    domains = {s.casefold().replace("-", "") for s in WEB.findall(" ".join(header))}
-    candidates = []
+def sender_candidates(lines, receipt):
+    """Absenderhinweise aus Kopf, Absenderzeile und Firmenwebseite gewichten."""
+    sites = {s.casefold() for s in WEB.findall(" ".join(lines))}
+    domains = {s.replace("-", "") for s in sites}
+    # Zwei Schreibweisen derselben Kurzmarke, z. B. www.abc.de und www.a-b-c.de.
+    if not receipt and len(domains) == 1:
+        brand = next(iter(domains))
+        if brand.isalpha() and 2 <= len(brand) <= 5:
+            if len(sites) > 1:
+                yield 8, brand.upper()
+            else:
+                # Die zweite Schreibweise kann auch in der Kontaktadresse
+                # im Firmenfuß stehen. Zusätzlich die gedruckte Kurzmarke
+                # und einen Firmenzusatz verlangen.
+                footer = " ".join(lines[-10:])
+                contacts = {s.casefold() for s in CONTACT.findall(footer)}
+                if (len(contacts) == 1 and contacts != sites
+                        and next(iter(contacts)).replace("-", "") == brand
+                        and LEGAL.search(footer)
+                        and re.search(rf"\b{re.escape(brand.upper())}\b", footer)):
+                    yield 6, brand.upper()
     recipient = False
-    for i, line in enumerate(header):
-        if RECIPIENT.match(line):
+    for i, original in enumerate(lines):
+        label = ISSUER.match(original)
+        if RECIPIENT.match(original):
+            recipient = True
+        if not label and (i >= 18 or recipient):
+            continue
+        line = original
+        following = lines[i + 1] if i + 1 < len(lines) else ""
+        if label:
+            line = line[label.end():] or following
+            if RECIPIENT.match(line):
+                continue
+        elif not receipt and KEYWORD.search(line):
+            # Der Adressat kann mit der Überschrift in einer Zeile stehen.
             recipient = True
             continue
-        label = ISSUER.match(line)
-        if recipient and (not label or label[0].lower().startswith("firma")):
+        elif not receipt and POSTAL.search(following):
+            # Ein unbeschrifteter mehrzeiliger Anschriftenblock ist mehrdeutig.
             continue
-        if label:
-            line = line[label.end():] or (header[i+1] if i+1 < len(header) else "")
         line = re.split(r"[|•·;]|\s+-\s+", line, maxsplit=1)[0].strip("*# -.,")
         legal = LEGAL.search(line)
         if legal:
+            if not line[:legal.start()].strip():
+                continue
             line = line[:legal.end()]
         if not 2 <= len(line) <= 100 or NON_NAME.search(line) or sum(c.isalpha() for c in line) < 2:
             continue
@@ -218,14 +392,28 @@ def company(lines, receipt):
             if brand.casefold().replace("-", "") in domains:
                 if n > 1:
                     brand = "".join(w.capitalize() if w.isupper() else w for w in words[:n])
-                candidates.append((9 if receipt else 6, brand))
-        if label or legal:
-            candidates.append((10 if label else 8, line))
+                yield 9, brand
+        if label:
+            yield 12, line
+        elif legal and (i < 3 or receipt or POSTAL.search(original)):
+            yield 10 if POSTAL.search(original) else 7, line
         elif i < 2 and len(words) <= 6 and not any(c.isdigit() for c in line):
-            following = header[i+1] if i+1 < len(header) else ""
-            if receipt or re.search(r"str\.|straße|strasse|weg\b|platz\b|^rechnung\b|^lieferschein\b", following, re.I):
-                candidates.append((3, line))
-    return max(candidates, key=lambda c: c[0], default=(0, ""))[1]
+            if receipt or re.match(r"^(?:rechnung|lieferschein)\b", following, re.I):
+                yield 4 if i == 0 else 3, line
+
+
+def sender(pages, receipt):
+    """Bei widersprüchlichen gleichwertigen Absenderangaben keinen Namen raten."""
+    best = 0
+    choices = {}
+    for page in pages:
+        for score, value in sender_candidates(page, receipt):
+            if score > best:
+                choices.clear()
+                best = score
+            if score == best:
+                choices.setdefault(value.casefold(), value)
+    return next(iter(choices.values())) if len(choices) == 1 else ""
 
 
 def safe_part(value, limit):
@@ -240,10 +428,10 @@ def safe_part(value, limit):
 def document_stem(title, texts, scan_stem):
     pages = [lines_of(text) for text in texts]
     folder = title.folder
-    issued = issue_date(pages, folder)
+    issued = issue_date(pages, folder, title.reference)
     scanned = re.match(r"Scan_(\d{4}-\d\d-\d\d)_", scan_stem)
     day = issued.isoformat() if issued else (scanned[1] if scanned else date.today().isoformat())
-    seller = next(filter(None, (company(p, folder == "Bons") for p in pages)), "")
+    seller = sender(pages, folder == "Bons")
     parts = [day, safe_part(seller, 110) or "Unbekannt", TYPES[folder]]
     if folder in LABELS:
         lines = [line for page in pages for line in page]

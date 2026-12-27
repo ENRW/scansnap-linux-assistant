@@ -21,4 +21,13 @@ Scans/
 *.tiff
 *.pdf
 *.txt
+*.tsv
 *.log
+
+# Local Arch builds and packages
+/.aur-build.*/
+/dist/
+/packaging/aur/src/
+/packaging/aur/pkg/
+/packaging/aur/*.tar.*
+/packaging/aur/*.part

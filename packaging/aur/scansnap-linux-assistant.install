@@ -1,0 +1,10 @@
+post_install() {
+    echo 'ScanSnap iX1400: connect it via USB, open the lid and close Skanpage.'
+    echo 'Run scansnap-linux-assistant setup as your desktop user to enable the button.'
+    echo 'Existing local installations are left alone. See /usr/share/doc/scansnap-linux-assistant/ARCH.md.'
+}
+
+post_upgrade() {
+    echo 'After all scans finish, restart the user service to load the updated code:'
+    echo '  systemctl --user restart scansnap.service'
+}

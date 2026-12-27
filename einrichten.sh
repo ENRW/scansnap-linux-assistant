@@ -34,7 +34,7 @@ uninstall_assistant() {
         grep -Fxq "$marker" "$unit" && grep -Fxq "$marker" "$conf" ||
         die "Keine passende Installation gefunden. Es wurde nichts entfernt."
     systemctl --user disable --now scansnap.service
-    rm -f -- "$unit" "$conf" "$app/button" "$app/scan_names.py" "$app/scansnap.py"
+    rm -f -- "$unit" "$conf" "$app/button" "$app/scan_names.py" "$app/scan_ocr.py" "$app/scan_progress.py" "$app/scansnap.py"
     rmdir -- "$app" || echo "Weitere Dateien bleiben in $app."
     systemctl --user daemon-reload
     echo "ScanSnap Linux Assistant entfernt. Die Scans bleiben erhalten."
@@ -76,6 +76,8 @@ done
 (( ${#missing[@]} == 0 )) || die "Fehlende Programme: ${missing[*]}"
 /usr/bin/python3 -I -B -c 'import numpy, PIL; from PIL import Image, ImageFilter' ||
     die "Die Systemversion von Python benötigt NumPy und Pillow."
+/usr/bin/python3 -I -B -c 'import dbus' 2>/dev/null ||
+    echo "Hinweis: Für den KDE-Fortschrittsbalken bitte python-dbus installieren." >&2
 languages=$(tesseract --list-langs)
 for lang in deu eng osd; do
     grep -Fxq "$lang" <<< "$languages" || die "Tesseract-Sprachdaten fehlen: $lang"
@@ -114,7 +116,7 @@ mkdir -p "$config/systemd/user" "$HOME/.local/lib" \
     "$folder/Bons" "$folder/Rechnungen" "$folder/Lieferscheine"
 mkdir "$app"
 install -m 700 "$build/button" "$app/button"
-install -m 600 scan_names.py scansnap.py "$app/"
+install -m 600 scan_names.py scan_ocr.py scan_progress.py scansnap.py "$app/"
 install -m 600 scansnap.service "$unit"
 # EnvironmentFile uses systemd double quotes, not shell expansion.
 escaped=${folder//\\/\\\\}

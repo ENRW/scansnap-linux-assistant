@@ -61,6 +61,8 @@ PROBE
         self.run_setup()
         self.assertTrue(self.unit.is_file())
         self.assertTrue((self.app / "button").is_file())
+        self.assertTrue((self.app / "scan_progress.py").is_file())
+        self.assertTrue((self.app / "scan_ocr.py").is_file())
         self.assertIn(f'SCANSNAP_FOLDER="{self.scans}"', self.conf.read_text())
         self.assertEqual(self.conf.stat().st_mode & 0o777, 0o600)
         self.assertIn("--user enable --now scansnap.service",
@@ -72,6 +74,74 @@ PROBE
         self.assertEqual(pdf.read_bytes(), b"existing file")
         for path in (self.conf, self.app, self.unit):
             self.assertFalse(path.exists())
+
+    def test_scanner_button_events(self):
+        # Replay the sensor's short pulses with a monotonic clock, without USB.
+        source = """
+#define main button_program_main
+#include "button.c"
+#undef main
+#include <assert.h>
+int main(void) {
+    struct press key = {0};
+    assert(sample_interval(&key, 0) == 80);
+    assert(sample_interval(&key, 1) == 10);
+    assert(!button_event(&key, 1, 0));  /* held when opened */
+    assert(!button_event(&key, 0, 40));
+    assert(!button_event(&key, 1, 200));
+    assert(sample_interval(&key, 0) == 10);
+    assert(!button_event(&key, 1, 210));
+    assert(!button_event(&key, 0, 225));
+    assert(!button_event(&key, 1, 249)); /* contact bounce */
+    assert(key.count == 1);
+    assert(!button_event(&key, 0, 330));
+    assert(!button_event(&key, 0, 1499));
+    assert(button_event(&key, 0, 1500) == 10);
+    key = (struct press){0};
+    assert(!button_event(&key, 0, 0));
+    assert(!button_event(&key, 1, 22099));
+    assert(!button_event(&key, 0, 22166));
+    assert(!button_event(&key, 1, 22499));
+    assert(!button_event(&key, 0, 22525));
+    assert(!button_event(&key, 1, 22550)); /* bounce after press two */
+    assert(!button_event(&key, 0, 23798));
+    assert(button_event(&key, 0, 23799) == 12);
+    /* A short second pulse with the feeder loaded used to be lost. */
+    for (int gap = 70; gap <= 720; gap += 10) {
+        key = (struct press){0};
+        assert(!button_event(&key, 0, 0));
+        assert(!button_event(&key, 1, 500));
+        assert(!button_event(&key, 0, 511));
+        assert(!button_event(&key, 1, 500 + gap));
+        assert(key.count == 2);
+        assert(!button_event(&key, 0, 511 + gap));
+        assert(button_event(&key, 0, 500 + gap + PRESS_GAP_MS) == 12);
+    }
+    key = (struct press){0};
+    assert(!button_event(&key, 0, 0));
+    assert(!button_event(&key, 1, 100));
+    assert(!button_event(&key, 0, 140));
+    assert(!button_event(&key, 1, 1210)); /* slow second press */
+    assert(!button_event(&key, 0, 1235));
+    assert(button_event(&key, 1, 2400) == 13); /* full window for press three */
+    key = (struct press){0};
+    for (int i = 0; i < 3; i++) {
+        assert(!button_event(&key, 0, i * 125));
+        assert(button_event(&key, 1, i * 125 + 25) == (i == 2 ? 13 : 0));
+    }
+    key = (struct press){0};
+    assert(!button_event(&key, 0, 0));
+    assert(!button_event(&key, 1, 100));
+    assert(!button_event(&key, 1, 750));
+    assert(button_event(&key, 1, 1400) == 10); /* held button */
+    return 0;
+}
+"""
+        executable = self.home / "events"
+        subprocess.run(["gcc", "-std=c17", "-Wall", "-Wextra", "-Werror",
+                        "-I", SCRIPT.parent, "-x", "c", "-", "-lsane", "-o", executable],
+                       text=True, input=source, cwd=self.home, check=True)
+        subprocess.run([executable], check=True, timeout=5)
 
     def test_ambiguous_device_requires_a_choice(self):
         self.env["DEVICES"] = DEVICE + "\nfujitsu:ScanSnap iX1400:002"

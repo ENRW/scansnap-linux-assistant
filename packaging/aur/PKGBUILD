@@ -1,0 +1,67 @@
+# Maintainer: ENRW <https://github.com/ENRW/scansnap-linux-assistant/issues>
+# SPDX-License-Identifier: MIT
+
+pkgname=scansnap-linux-assistant
+pkgver=0.1.0
+pkgrel=14
+pkgdesc='ScanSnap iX1400 button service with local OCR and searchable PDFs for KDE Plasma'
+arch=('x86_64')
+url='https://github.com/ENRW/scansnap-linux-assistant'
+license=('MIT')
+# External commands and OCR data are checked by the packaged 'check' command.
+depends=('glibc' 'imagemagick' 'libnotify' 'procps-ng' 'python' 'python-dbus' 'python-numpy'
+         'python-pillow' 'qpdf' 'sane' 'skanpage' 'systemd' 'tesseract'
+         'tesseract-data-deu' 'tesseract-data-eng' 'tesseract-data-osd' 'xdg-user-dirs')
+checkdepends=('poppler' 'ttf-dejavu')
+install="$pkgname.install"
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz"
+        "$pkgname" 'cli.py' 'batch-processing.patch' 'package-imports.patch' 'ARCH.md' 'LICENSE')
+sha256sums=('6b89130f729f1fe1abca02d50da382694af9bc650581d082720b0ec131092cbe'
+            'd01514caa9bd561212ff030b1f8cb86adc2fe6ce7e4ebfd36676857778665f35'
+            '2335a6769bc8d19734a140d7d103b5f0c40f0d2599d58dbc68cd5b47e6a1cddb'
+            'fd93c06048227113c4d14ac65a504575ad6aa59b7e5dd94aadda33d440de41db'
+            '48aff2434801692946d78d42e233ed6bc3347bb9ea67fd66a304684c2531224c'
+            '5ac9a7724f8233c344b5ea67e7dd539374f6956ac910284426846af206759288'
+            '990f2d9367303eadb9ac8d122d02f4db45327afc90f8bf597885a0128405f2d4')
+
+prepare() {
+    cd "$pkgname-$pkgver"
+    # Local changes since v0.1.0. Drop this patch with the next upstream release.
+    patch --fuzz=0 -p1 < "$srcdir/batch-processing.patch"
+    # Keep upstream's standalone installer intact for its own tests.
+    local app="$srcdir/image/usr/lib/$pkgname/scansnap_assistant"
+    install -Dm755 "$srcdir/$pkgname" "$srcdir/image/usr/bin/$pkgname"
+    install -Dm644 scansnap.py scan_names.py scan_ocr.py scan_progress.py -t "$app/"
+    install -m644 "$srcdir/cli.py" "$app/__main__.py"
+    touch "$app/__init__.py"
+    patch --fuzz=0 -d "$app" -p1 < "$srcdir/package-imports.patch"
+    # Retain the upstream unit name so a manual user unit takes precedence.
+    sed -e "s|%h/.local/lib/scansnap/scansnap.py|/usr/bin/$pkgname service|" \
+        -e '/^\[Unit\]$/a ConditionPathExists=%h/.config/scansnap.conf' \
+        scansnap.service > "$srcdir/image/scansnap.service"
+}
+
+build() {
+    cd "$pkgname-$pkgver"
+    gcc $CPPFLAGS $CFLAGS -std=c17 -Wall -Wextra button.c \
+        -o "$srcdir/image/usr/lib/$pkgname/scansnap_assistant/button" $LDFLAGS -lsane
+}
+
+check() {
+    cd "$pkgname-$pkgver"
+    grep -Fq "/usr/bin/$pkgname service" "$srcdir/image/scansnap.service"
+    OPENBLAS_NUM_THREADS=1 "$srcdir/image/usr/bin/$pkgname" check
+    OPENBLAS_NUM_THREADS=1 MAGICK_THREAD_LIMIT=2 python -B -m unittest -v
+}
+
+package() {
+    cd "$pkgname-$pkgver"
+    local app="$srcdir/image/usr/lib/$pkgname/scansnap_assistant"
+    local dest="$pkgdir/usr/lib/$pkgname/scansnap_assistant"
+    install -Dm755 "$srcdir/image/usr/bin/$pkgname" -t "$pkgdir/usr/bin/"
+    install -Dm755 "$app/button" -t "$dest/"
+    install -Dm644 "$app"/{__init__,__main__,scansnap,scan_names,scan_ocr,scan_progress}.py -t "$dest/"
+    install -Dm644 "$srcdir/image/scansnap.service" -t "$pkgdir/usr/lib/systemd/user/"
+    install -Dm644 README.md README.en.md "$srcdir/ARCH.md" -t "$pkgdir/usr/share/doc/$pkgname/"
+    install -Dm644 LICENSE -t "$pkgdir/usr/share/licenses/$pkgname/"
+}

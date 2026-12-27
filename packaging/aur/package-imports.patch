@@ -1,0 +1,32 @@
+--- a/scansnap.py
++++ b/scansnap.py
+@@ -6,5 +6,4 @@
+ import shutil
+ import subprocess
+-import sys
+ import tempfile
+ import time
+@@ -20,11 +19,7 @@
+ from PIL import Image, ImageFilter, ImageOps
+ 
+-# Der Dienst läuft mit python -I. Nur das eigene Installationsverzeichnis
+-# für das lokale Modul freigeben, unabhängig vom aktuellen Arbeitsverzeichnis.
+-if sys.flags.isolated:
+-    sys.path.insert(0, str(Path(__file__).resolve().parent))
+-from scan_names import Title, classify, confirm_header, document_stem, needs_header_check
+-from scan_ocr import corrected_stream, refine
+-from scan_progress import Progress
++from .scan_names import Title, classify, confirm_header, document_stem, needs_header_check
++from .scan_ocr import corrected_stream, refine
++from .scan_progress import Progress
+ 
+ 
+--- a/scan_ocr.py
++++ b/scan_ocr.py
+@@ -11,5 +11,5 @@
+ from PIL import Image, ImageOps
+ 
+-from scan_names import FOLDERS, GENERIC, LABELS
++from .scan_names import FOLDERS, GENERIC, LABELS
+ 
+ 
